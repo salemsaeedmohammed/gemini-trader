@@ -2,6 +2,7 @@ import express, { Request, Response } from 'express';
 import dotenv from 'dotenv';
 import path from 'path';
 import fs from 'fs';
+import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, Type } from '@google/genai';
 import {
@@ -86,14 +87,60 @@ dotenv.config();
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+const APP_ROOT = path.basename(__dirname) === 'dist' ? path.resolve(__dirname, '..') : __dirname;
 
 const app = express();
-const port = process.env.PORT || 3000;
+const port = Number(process.env.PORT) || 3000;
+
+function safeEqualString(a: string, b: string): boolean {
+  const hashA = crypto.createHash('sha256').update(a).digest();
+  const hashB = crypto.createHash('sha256').update(b).digest();
+  return crypto.timingSafeEqual(hashA, hashB);
+}
+
+// Protect all pages and /api/* routes with HTTP Basic Auth when DASHBOARD_PASSWORD is set (or in production).
+// /api/health stays public with no data.
+app.use((req: Request, res: Response, next) => {
+  if (req.path === '/api/health') {
+    return next();
+  }
+
+  const requiredPassword = process.env.DASHBOARD_PASSWORD?.trim();
+  if (!requiredPassword) {
+    if (process.env.NODE_ENV === 'production') {
+      return res.status(503).send('Server misconfigured: DASHBOARD_PASSWORD is not set.');
+    }
+    return next();
+  }
+
+  const authHeader = req.headers.authorization;
+  if (authHeader && authHeader.startsWith('Basic ')) {
+    try {
+      const decoded = Buffer.from(authHeader.slice(6), 'base64').toString('utf8');
+      const sepIdx = decoded.indexOf(':');
+      if (sepIdx !== -1) {
+        const user = decoded.slice(0, sepIdx);
+        const pass = decoded.slice(sepIdx + 1);
+        if (safeEqualString(user, 'admin') && safeEqualString(pass, requiredPassword)) {
+          return next();
+        }
+      }
+    } catch {}
+  }
+
+  res.setHeader('WWW-Authenticate', 'Basic realm="Gemini Crypto Trader", charset="UTF-8"');
+  if (req.path.startsWith('/api/')) {
+    return res.status(401).json({ error: 'Authentication required' });
+  }
+  return res.status(401).send('Authentication required');
+});
 
 app.use(express.json({ limit: '10mb' }));
 
 // Ensure server state directory exists
-const DATA_DIR = path.resolve(__dirname, 'data');
+const DATA_DIR = path.resolve(APP_ROOT, 'data');
+const SEED_DATA_DIR = path.resolve(APP_ROOT, 'seed-data');
+const DIST_DIR = path.resolve(APP_ROOT, 'dist');
 const STATE_FILE = path.resolve(DATA_DIR, 'portfolio_state.json');
 const REPLAY_CACHE_FILE = path.resolve(DATA_DIR, 'replay_cache.json');
 const KLINES_1H_CACHE_FILE = path.resolve(DATA_DIR, 'klines_1h_cache.json');
@@ -569,8 +616,35 @@ function updateChampionPerformance() {
   }
 }
 
+// Seed empty mounted volume on first start from repo seed-data if available
+function initializeEmptyDataVolumeIfNeeded() {
+  try {
+    if (!fs.existsSync(DATA_DIR)) {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+    }
+    if (!fs.existsSync(STATE_FILE) && fs.existsSync(SEED_DATA_DIR)) {
+      const seedFiles = ['portfolio_state.json', 'replay_cache.json', 'klines_1h_cache.json', 'funding_cache.json'];
+      let seededState = false;
+      for (const fileName of seedFiles) {
+        const src = path.resolve(SEED_DATA_DIR, fileName);
+        const dest = path.resolve(DATA_DIR, fileName);
+        if (fs.existsSync(src) && !fs.existsSync(dest)) {
+          fs.copyFileSync(src, dest);
+          if (fileName === 'portfolio_state.json') seededState = true;
+        }
+      }
+      if (seededState) {
+        console.log(`[Server] Empty data volume detected — initialized state from ${SEED_DATA_DIR}`);
+      }
+    }
+  } catch (e) {
+    console.warn('[Server] Could not seed data volume from seed-data:', e);
+  }
+}
+
 // Load state from file or default
 function loadStateFromDisk() {
+  initializeEmptyDataVolumeIfNeeded();
   try {
     if (fs.existsSync(STATE_FILE)) {
       const data = fs.readFileSync(STATE_FILE, 'utf-8');
@@ -4316,16 +4390,10 @@ app.post('/api/experiments/reset', (req: Request, res: Response) => {
   });
 });
 
-// Health check
+// Health check (public, contains no portfolio or system data)
 app.get('/api/health', (_req: Request, res: Response) => {
   res.json({
     status: 'ok',
-    aiConfigured: Boolean(ai),
-    serverStorage: Boolean(fs.existsSync(STATE_FILE)),
-    botStatus: serverState?.botStatus || 'RUNNING',
-    balance: serverState?.balance || 10000,
-    openPositionsCount: serverState?.positions?.length || 0,
-    experimentsCount: serverState?.experiments?.length || 0,
     timestamp: new Date().toISOString(),
   });
 });
@@ -4333,6 +4401,12 @@ app.get('/api/health', (_req: Request, res: Response) => {
 // Vite middleware / Static server setup
 async function startServer() {
   const isProd = process.env.NODE_ENV === 'production';
+  const dashboardPassword = process.env.DASHBOARD_PASSWORD?.trim();
+  if (isProd && !dashboardPassword) {
+    console.error('FATAL: DASHBOARD_PASSWORD environment variable must be set in production (NODE_ENV=production). Refusing to start.');
+    process.exit(1);
+  }
+
   if (!isProd) {
     const { createServer } = await import('vite');
     const vite = await createServer({
@@ -4341,14 +4415,17 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    app.use(express.static(path.resolve(__dirname, 'dist')));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.resolve(__dirname, 'dist', 'index.html'));
+    app.use(express.static(DIST_DIR));
+    app.get('*', (req, res) => {
+      if (req.path.startsWith('/api/')) {
+        return res.status(404).json({ error: 'Not found' });
+      }
+      res.sendFile(path.resolve(DIST_DIR, 'index.html'));
     });
   }
 
   app.listen(port, () => {
-    console.log(`Gemini Crypto Asset Manager Server running on port ${port}`);
+    console.log(`Gemini Crypto Asset Manager Server running on port ${port} (mode: ${isProd ? 'production' : 'development'})`);
     startAutonomousBackgroundEngines();
     runStartupChampionBacktest()
       .then(() => {

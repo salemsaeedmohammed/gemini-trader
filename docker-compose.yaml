@@ -1,0 +1,17 @@
+services:
+  gemini-trader:
+    build:
+      context: ${GIT_CONTEXT:-https://github.com/salemsaeedmohammed/gemini-trader.git#main}
+      dockerfile: Dockerfile
+    ports:
+      - "3200:3000"
+    restart: unless-stopped
+    volumes:
+      - gemini_trader_data:/app/data
+    environment:
+      - GEMINI_API_KEY=${GEMINI_API_KEY}
+      - DASHBOARD_PASSWORD=${DASHBOARD_PASSWORD}
+      - TZ=Asia/Dubai
+
+volumes:
+  gemini_trader_data:
