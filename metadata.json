@@ -1,0 +1,6 @@
+{
+  "name": "Gemini Trader - Autonomous AI Crypto Terminal",
+  "description": "Autonomous crypto trading terminal powered by Gemini with live market analytics, algorithmic TA, disciplined risk management, and self-improving strategy memory.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
